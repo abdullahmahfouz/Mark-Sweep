@@ -2,6 +2,10 @@
 
 A custom implementation of a Virtual Machine (VM) memory manager with a Mark-and-Sweep Garbage Collector. This project demonstrates low-level understanding of language runtimes, memory management lifecycles, and pointer manipulation in C.
 
+## Credits
+
+I built this as a course project at Trent University. It is based on Bob Nystrom's tutorial [Baby's First Garbage Collector](https://journal.stuffwithstuff.com/2013/12/08/babys-first-garbage-collector/), which it follows closely for the object model, the mark phase and the sweep phase.
+
 ##  Key Features
 
 * **Mark-and-Sweep Algorithm**: Implements a two-phase garbage collection system:
@@ -29,3 +33,4 @@ typedef struct sObject {
         };
     };
 } Object;
+```
