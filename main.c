@@ -12,6 +12,7 @@ typedef struct sObject {
     ObjectType type;
     unsigned char marked;
     struct sObject* next; // The internal link for the "Sweep" phase
+    struct sObject* nextToMark; // Links the "Mark" phase worklist
 
     union {
         int value; // For Integers
@@ -37,6 +38,7 @@ int maxObjects = INITIAL_GC_THRESHOLD;
 
 /* Forward declarations */
 void gc(void);
+void resetVM(void);
 void test1_ObjectsOnStack(void);
 void test2_UnreachedObjects(void);
 void test3_Reachability(void);
@@ -47,12 +49,25 @@ void test7_DeepRecursion(void);
 void test8_PartialDelete(void);
 void test9_FullClear(void);
 void test10_Reallocation(void);
+void test11_DeepChains(void);
+void test12_ReachableCycles(void);
+void test13_ThresholdAfterFullCollection(void);
+
+/* Test check that, unlike assert(), still runs when NDEBUG is defined */
+#define CHECK(condition) \
+    do { \
+        if (!(condition)) { \
+            fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+            exit(1); \
+        } \
+    } while (0)
 
 /**
- * Hey, this is where everything starts! We run all 10 tests to make sure our
+ * Hey, this is where everything starts! We run all the tests to make sure our
  * garbage collector actually works. These tests check everything from basic
  * stuff (like "don't delete things we're still using") to trickier scenarios
- * (like circular references that would normally cause memory leaks).
+ * (like circular references that would normally cause memory leaks). The first
+ * failed check stops the program with a nonzero exit status.
  */
 int main() {
     test1_ObjectsOnStack();
@@ -65,6 +80,12 @@ int main() {
     test8_PartialDelete();
     test9_FullClear();
     test10_Reallocation();
+    test11_DeepChains();
+    test12_ReachableCycles();
+    test13_ThresholdAfterFullCollection();
+
+    resetVM(); // Free whatever the last test left behind
+    printf("All tests passed.\n");
     return 0;
 }
 
@@ -91,6 +112,7 @@ Object* newObject(ObjectType type) {
 
     object->type = type;
     object->marked = 0; // Starts unmarked
+    object->nextToMark = NULL;
 
     // Add to linked list of all objects
     object->next = firstObject;
@@ -161,23 +183,45 @@ Object* pushPair() {
 
 
 /**
+ * Marks an object and adds it to the list of objects we still need to look inside.
+ * 
+ * We skip anything that's null or already marked, so each object joins the list
+ * at most once and cycles can't loop forever.
+ */
+void addToWorklist(Object** worklist, Object* object) {
+    if (object == NULL || object->marked) return;
+
+    object->marked = 1;
+    object->nextToMark = *worklist;
+    *worklist = object;
+}
+
+/**
  * Marks an object as "still in use, don't delete me!"
  * 
  * This is the heart of the "mark" part of mark-and-sweep. We tag this object
  * as important, and if it's a pair, we follow the references and mark those too.
- * We skip anything that's already marked or null to avoid infinite loops.
+ * 
+ * This uses a worklist instead of recursion, so a long chain can't overflow the
+ * C stack. The list is threaded through the objects themselves: that costs one
+ * extra pointer per object, but marking never has to allocate, so it can't fail
+ * halfway through a GC when memory is already tight. (Pointer reversal would
+ * save that pointer, but it's much harder to follow.)
  */
 void mark(Object* object) {
-    // Skip if null or already marked (avoids infinite loops)
-    if (object == NULL || object->marked) return;
+    Object* worklist = NULL;
+    addToWorklist(&worklist, object);
 
-    // Mark it
-    object->marked = 1;
+    while (worklist != NULL) {
+        Object* current = worklist;
+        worklist = current->nextToMark;
+        current->nextToMark = NULL;
 
-    // If pair, mark both parts
-    if (object->type == OBJ_PAIR) {
-        mark(object->head);
-        mark(object->tail);
+        // If pair, mark both parts
+        if (current->type == OBJ_PAIR) {
+            addToWorklist(&worklist, current->head);
+            addToWorklist(&worklist, current->tail);
+        }
     }
 }
 
@@ -239,7 +283,8 @@ void gc() {
     clock_t end = clock();
     double time_spent = (double)(end - start) / CLOCKS_PER_SEC;
 
-    if (maxObjects == 0) maxObjects = INITIAL_GC_THRESHOLD;
+    // If nothing survived, doubling would give 0 and GC would never trigger again
+    if (numObjects == 0) maxObjects = INITIAL_GC_THRESHOLD;
     else maxObjects = numObjects * 2;
 
     // Only print if we actually collected something or if it took measurable time
@@ -254,15 +299,44 @@ void gc() {
  * Wipes everything clean so we can start fresh.
  * 
  * Between tests, we need to reset back to square one - empty stack, no objects,
- * original limits. This way each test starts with a clean slate and doesn't
+ * original limits. Every object still on the heap gets freed. This way each test starts with a clean slate and doesn't
  * interfere with the others.
  */
 void resetVM() {
     // Reset all VM state so tests don't interfere
     stackSize = 0;
-    firstObject = NULL;
+    while (firstObject != NULL) {
+        Object* next = firstObject->next;
+        free(firstObject);
+        firstObject = next;
+    }
     numObjects = 0;
     maxObjects = INITIAL_GC_THRESHOLD;
+}
+
+/**
+ * Checks that exactly this many objects are alive.
+ * 
+ * We count the real heap list instead of just trusting numObjects, and make
+ * sure no marks were left behind to confuse the next GC.
+ */
+void checkLiveObjects(int expected) {
+    int count = 0;
+    for (Object* object = firstObject; object != NULL; object = object->next) {
+        CHECK(!object->marked);
+        count++;
+    }
+    CHECK(count == expected);
+    CHECK(numObjects == expected);
+}
+
+/**
+ * Checks that an object is an integer with the value we expect.
+ */
+void checkInt(Object* object, int expected) {
+    CHECK(object != NULL);
+    CHECK(object->type == OBJ_INT);
+    CHECK(object->value == expected);
 }
 
 /**
@@ -277,7 +351,12 @@ void test1_ObjectsOnStack() {
     pushInt(1);
     pushInt(2);
     gc();
-    
+
+    checkLiveObjects(2);
+    CHECK(stackSize == 2);
+    checkInt(stack[0], 1);
+    checkInt(stack[1], 2);
+    CHECK(maxObjects == 4); // Double the survivors
 }
 
 /**
@@ -293,7 +372,10 @@ void test2_UnreachedObjects() {
     pushInt(2);
     pop(); // Drop 2
     pop(); // Drop 1
+    checkLiveObjects(2); // Still there until GC runs
     gc();
+
+    checkLiveObjects(0);
 }
 
 /**
@@ -308,8 +390,15 @@ void test3_Reachability() {
     resetVM();
     pushInt(1);
     pushInt(2);
-    pushPair(); // Pair holding 1 and 2
+    Object* pair = pushPair(); // Pair holding 1 and 2
     gc();
+
+    checkLiveObjects(3);
+    CHECK(stackSize == 1 && stack[0] == pair);
+    CHECK(pair->type == OBJ_PAIR);
+    checkInt(pair->head, 1);
+    checkInt(pair->tail, 2);
+    CHECK(maxObjects == 6);
 }
 
 /**
@@ -340,9 +429,11 @@ void test4_Cycles() {
     pop(); // Remove a
     
     // Mark-sweep handles cycles, reference counting would leak
+    checkLiveObjects(6);
     gc();
-    
+    checkLiveObjects(0);
 }
+
 /**
  * Test 5: Make sure GC kicks in automatically when needed.
  * 
@@ -356,15 +447,20 @@ void test5_HeapGrowth() {
     // maxObjects starts at 8
     for (int i = 0; i < 10; i++) {
         pushInt(i);
+        // GC runs just before the 9th object, and all 8 survivors double the limit
+        CHECK(maxObjects == (i < 8 ? 8 : 16));
     }
-    
-    
+
+    checkLiveObjects(10);
+    for (int i = 0; i < 10; i++) {
+        checkInt(stack[i], i);
+    }
 }
 
 /**
  * Test 6: Can we handle lots of rapid creation and deletion?
  * 
- * We create 1000 objects and immediately throw them all away in a loop.
+ * We create up to 50000 objects and immediately throw them all away in a loop.
  * This tests if the GC can keep up with lots of temporary objects without
  * leaking memory or getting confused.
  */
@@ -388,7 +484,9 @@ void test6_PerformanceChurn() {
         }
         
         // Manual trigger to measure the full sweep of 'size' garbage objects
+        checkLiveObjects(size);
         gc(); 
+        checkLiveObjects(0);
     }
 }
 
@@ -396,7 +494,7 @@ void test6_PerformanceChurn() {
  * Test 7: Can we handle really deep nested structures?
  * 
  * We build a linked list 20 layers deep (like a chain). This makes sure our
- * recursive marking doesn't crash when following long chains of references.
+ * marking doesn't miss anything when following long chains of references.
  * All 41 objects should survive.
  */
 void test7_DeepRecursion() {
@@ -409,6 +507,16 @@ void test7_DeepRecursion() {
     }
     gc();
     // 1 Int + 20 * (1 Int + 1 Pair) = 41 objects
+    checkLiveObjects(41);
+
+    // Walk back down the chain, newest pair first
+    Object* object = stack[0];
+    for (int i = 19; i >= 0; i--) {
+        CHECK(object->type == OBJ_PAIR);
+        checkInt(object->tail, i);
+        object = object->head;
+    }
+    checkInt(object, 0);
 }
 
 /**
@@ -425,7 +533,11 @@ void test8_PartialDelete() {
     pushInt(20);
     pop(); // 20 becomes garbage
     gc();
-   
+
+    checkLiveObjects(1);
+    CHECK(stackSize == 1);
+    checkInt(stack[0], 10);
+    CHECK(maxObjects == 2);
 }
 
 /**
@@ -442,8 +554,9 @@ void test9_FullClear() {
     pushPair();
     // Clear entire stack
     stackSize = 0;
+    checkLiveObjects(3);
     gc();
-    
+    checkLiveObjects(0);
 }
 
 /**
@@ -460,15 +573,122 @@ void test10_Reallocation() {
     pop();
     gc(); // Free the int
     Object* p1 = firstObject; // Should be NULL
+    CHECK(p1 == NULL);
+    checkLiveObjects(0);
     
     pushInt(2);
     Object* p2 = firstObject; // Should have new object
-    
+    CHECK(p2 == stack[0]);
+    checkInt(p2, 2);
+    gc();
+    checkLiveObjects(1);
+    checkInt(stack[0], 2);
 }
 
+/**
+ * Test 11: Can we mark a chain that's a million pairs long?
+ * 
+ * Recursive marking used one C stack frame per link and crashed here. We build
+ * the chain through the heads first, then through the tails, because a fix
+ * that only handles one side would still crash on the other.
+ */
+void test11_DeepChains() {
+    printf("Test 11: Deep Chains.\n");
+    const int depth = 1000000;
 
+    for (int linkByTail = 0; linkByTail <= 1; linkByTail++) {
+        printf(" Linking %d pairs by %s\n", depth, linkByTail ? "tail" : "head");
+        resetVM();
+        pushInt(-1);
+        for (int i = 0; i < depth; i++) {
+            pushInt(i);
+            if (linkByTail) {
+                // Swap so the chain is on top and becomes the tail
+                Object* top = stack[1];
+                stack[1] = stack[0];
+                stack[0] = top;
+            }
+            pushPair();
+        }
+        gc();
+        checkLiveObjects(2 * depth + 1);
+        CHECK(maxObjects == 2 * (2 * depth + 1));
 
+        Object* object = stack[0];
+        for (int i = depth - 1; i >= 0; i--) {
+            CHECK(object->type == OBJ_PAIR);
+            checkInt(linkByTail ? object->head : object->tail, i);
+            object = linkByTail ? object->tail : object->head;
+        }
+        checkInt(object, -1);
 
+        pop();
+        gc();
+        checkLiveObjects(0);
+    }
+}
 
+/**
+ * Test 12: Keep a cycle alive while we can still reach it.
+ * 
+ * Same cycle as test 4, but one of the pairs stays on the stack. Both pairs must
+ * survive (more than one GC, too), and go away once we let go of them.
+ */
+void test12_ReachableCycles() {
+    printf("Test 12: Reachable Cycles.\n");
+    resetVM();
+    pushInt(1);
+    pushInt(2);
+    Object* a = pushPair();
 
+    pushInt(3);
+    pushInt(4);
+    Object* b = pushPair();
 
+    a->tail = b; // 2 becomes garbage
+    b->tail = a; // 4 becomes garbage
+    pop(); // Remove b, still reachable through a
+
+    for (int i = 0; i < 2; i++) {
+        gc();
+        checkLiveObjects(4); // a, b, 1 and 3
+        CHECK(stack[0] == a);
+        CHECK(a->tail == b && b->tail == a);
+        checkInt(a->head, 1);
+        checkInt(b->head, 3);
+    }
+
+    pop(); // Remove a
+    gc();
+    checkLiveObjects(0);
+
+    // The smallest cycle: a pair that only points to itself
+    pushInt(5);
+    pushInt(6);
+    Object* self = pushPair();
+    self->head = self;
+    self->tail = self;
+    gc();
+    checkLiveObjects(1);
+    CHECK(stack[0] == self && self->head == self && self->tail == self);
+    pop();
+    gc();
+    checkLiveObjects(0);
+}
+
+/**
+ * Test 13: Keep collecting automatically after a GC that frees everything.
+ * 
+ * Doubling zero survivors used to set the limit to 0, which the object count
+ * never matched again, so automatic GC silently stopped for good.
+ */
+void test13_ThresholdAfterFullCollection() {
+    printf("Test 13: Threshold After Full Collection.\n");
+    resetVM();
+    for (int i = 0; i < 100; i++) {
+        pushInt(i);
+        pop(); // Immediately make it garbage
+        CHECK(numObjects <= INITIAL_GC_THRESHOLD);
+        CHECK(maxObjects == INITIAL_GC_THRESHOLD);
+    }
+}
