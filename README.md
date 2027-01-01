@@ -9,7 +9,7 @@ I built this as a course project at Trent University. It is based on Bob Nystrom
 ##  Key Features
 
 * **Mark-and-Sweep Algorithm**: Implements a two-phase garbage collection system:
-    * **Mark Phase**: Uses recursive DFS to traverse object graphs starting from the VM stack (roots).
+    * **Mark Phase**: Traverses object graphs iteratively, starting from the VM stack (roots). The worklist is linked through the objects themselves, so deep structures cannot overflow the C stack and marking never allocates memory.
     * **Sweep Phase**: Iterates through the heap to reclaim memory from unreachable objects (white objects) while resetting flags on survivors.
 * **Cycle Detection**: Capable of collecting circular references (e.g., Object A -> Object B -> Object A) which Reference Counting algorithms fail to handle.
 * **Dynamic Heap Growth**: Automatically triggers GC when the heap limit is reached and dynamically doubles heap size to accommodate growing workloads.
@@ -24,6 +24,7 @@ typedef struct sObject {
     ObjectType type;
     unsigned char marked; // GC Mark Bit
     struct sObject* next; // Heap Linked List
+    struct sObject* nextToMark; // Mark Phase Worklist
 
     union {
         int value;        // For Integers
@@ -34,3 +35,16 @@ typedef struct sObject {
     };
 } Object;
 ```
+
+##  Build and Test
+
+You need `make` and a C11 compiler (GCC or Clang).
+
+```sh
+make            # Build ./main
+make test       # Build and run the tests
+make sanitizer  # Run the tests with AddressSanitizer and UndefinedBehaviorSanitizer
+make clean      # Remove build outputs
+```
+
+The test program exits with a nonzero status if a check fails. On Linux, `make sanitizer` also detects memory leaks. On macOS, use `leaks --atExit -- ./main` instead.
